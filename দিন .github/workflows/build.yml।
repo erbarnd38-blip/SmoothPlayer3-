@@ -1,0 +1,242 @@
+- name: Apply 2.0.2 fixes
+        shell: bash
+        run: |
+          python3 - <<'PY_EOF'
+          from pathlib import Path
+          P = Path('app/src/main/java/com/example/smoothplayer/MainActivity.kt')
+          s = P.read_text()
+
+          def rep(a, b):
+              global s
+              assert a in s, 'not found: ' + a
+              s = s.replace(a, b, 1)
+
+          def cut(a, b, new):
+              global s
+              i = s.index(a); j = s.index(b, i)
+              s = s[:i] + new + s[j:]
+
+          def edit(path, a, b):
+              p = Path(path); t = p.read_text()
+              assert a in t, 'not found: ' + a
+              p.write_text(t.replace(a, b, 1))
+
+          # Android 11+: without this, speech recognition is reported as unavailable
+          edit('app/src/main/AndroidManifest.xml', '<application',
+               '<queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>\n    <application')
+          # Android 15: stop content drawing under the system bars
+          edit('app/src/main/res/values/styles.xml', '</style>',
+               '<item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>\n    </style>')
+          edit('app/build.gradle.kts', 'versionCode = 3', 'versionCode = 4')
+          edit('app/build.gradle.kts', '"2.0.1"', '"2.0.2"')
+          rep('pill("2.0.1"', 'pill("2.0.2"')
+
+          rep('private var restartQueued = false', '''private var restartQueued = false
+              private val io = Executors.newSingleThreadExecutor()
+              private var sourceLang = "hi-IN"
+              private val hideCaption = Runnable { captionText.visibility = View.GONE }''')
+          rep('selectedVideo = uri\n', 'clearCache(); selectedSubtitle = null; selectedVideo = uri\n')
+          rep('if (selectedVideo != null) playSelectedVideo()',
+              'if (selectedVideo != null) { val at = player.currentPosition; playSelectedVideo(); player.seekTo(at) }')
+          rep('buildModernUi()\n', '''buildModernUi()
+                  clearCache()
+                  setupFullscreen()
+          ''')
+
+          # Speech: restart only after results/errors, stop on permanent errors
+          rep('override fun onEndOfSpeech() { scheduleRecognitionRestart() }', 'override fun onEndOfSpeech() {}')
+          rep('override fun onError(error: Int) { scheduleRecognitionRestart() }',
+              '''override fun onError(error: Int) {
+                          if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == 12 || error == 13) {
+                              stopLiveCaptions(); status("এই ভাষায় বা অনুমতিতে সমস্যা (কোড $error)")
+                          } else scheduleRecognitionRestart()
+                      }''')
+          rep('"hi-IN")', 'sourceLang)')
+
+          # Current Gemini model; read all text parts
+          rep('gemini-2.5-flash:', 'gemini-3.5-flash-lite:')
+          rep('this short Hindi dialogue', 'this short dialogue (language: $sourceLang)')
+          rep('.put("generationConfig", JSONObject().put("temperature", 0.2).put("maxOutputTokens", 120))', '')
+          rep('.getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text").trim()',
+              '.getJSONObject("content").getJSONArray("parts").let { p -> (0 until p.length()).joinToString("") { p.getJSONObject(it).optString("text") } }.trim()')
+          rep('mainHandler.post { captionText.text = translated; captionText.visibility = View.VISIBLE;',
+              'mainHandler.post { if (!liveRunning) return@post; mainHandler.removeCallbacks(hideCaption); mainHandler.postDelayed(hideCaption, 6000); captionText.text = translated; captionText.visibility = View.VISIBLE;')
+
+          cut('private fun askGeminiKeyAndStart', 'private fun beginSpeechRecognition', r'''private fun askGeminiKeyAndStart() {
+                  val input = EditText(this).apply {
+                      hint = "Gemini API Key"
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  }
+                  val codes = arrayOf("hi-IN", "en-US", "ar-SA", "ko-KR")
+                  val spinner = Spinner(this)
+                  spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, arrayOf("হিন্দি", "ইংরেজি", "আরবি", "কোরিয়ান"))
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(input); addView(spinner) }
+                  AlertDialog.Builder(this).setTitle("ভিডিওর ভাষা ও API Key").setView(box)
+                      .setNegativeButton("বাতিল", null)
+                      .setPositiveButton("চালু করুন") { _, _ ->
+                          val key = input.text.toString().trim()
+                          if (key.isBlank()) toast("Gemini API Key দিন")
+                          else { geminiKey = key; sourceLang = codes[spinner.selectedItemPosition]; beginSpeechRecognition() }
+                      }.show()
+              }
+
+              ''')
+
+          # PIN with lockout
+          rep('!verifyPin(pin, prefs.getString("pin_salt", "") ?: "", saved)', '!checkPin(pin)')
+          rep('toast("PIN সঠিক নয়"); return@setPositiveButton', 'return@setPositiveButton')
+          cut('if (verifyPin(input.text', '}.show()', 'if (checkPin(input.text.toString())) showVaultItems()\n            ')
+
+          # Vault: background thread, 1 MB encrypted chunks (no out-of-memory)
+          cut('private fun encryptVideo', 'private fun unlockVault', r'''private fun encryptVideo(uri: Uri) {
+                  toast("এনক্রিপ্ট হচ্ছে, অ্যাপ বন্ধ করবেন না…")
+                  io.execute {
+                      val dir = File(filesDir, "private_vault").apply { mkdirs() }
+                      val tmp = File(dir, "vault_${System.currentTimeMillis()}.tmp")
+                      try {
+                          val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+                          val wrap = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, vaultKey()) }
+                          val wrapped = wrap.doFinal(key.encoded)
+                          val source = contentResolver.openInputStream(uri) ?: throw IllegalStateException("ভিডিও পড়া যায়নি")
+                          source.use { input ->
+                              java.io.DataOutputStream(FileOutputStream(tmp)).use { out ->
+                                  out.writeBytes("SPV2"); out.write(wrap.iv); out.writeInt(wrapped.size); out.write(wrapped)
+                                  var buf = ByteArray(1 shl 20); var next = ByteArray(1 shl 20)
+                                  var n = fill(input, buf); var i = 0L
+                                  do {
+                                      val m = fill(input, next)
+                                      val data = chunk(Cipher.ENCRYPT_MODE, key, i++, m == 0).doFinal(buf, 0, n)
+                                      out.writeBoolean(m == 0); out.writeInt(data.size); out.write(data)
+                                      val t = buf; buf = next; next = t; n = m
+                                  } while (n > 0)
+                              }
+                          }
+                          val done = File(dir, tmp.nameWithoutExtension + ".spv")
+                          check(tmp.renameTo(done))
+                          mainHandler.post { toast("Vault-এ রাখা হয়েছে। মূল ভিডিও আগের জায়গায় আছে।") }
+                      } catch (e: Exception) {
+                          tmp.delete()
+                          mainHandler.post { toast("Vault-এ রাখা যায়নি: ${e.message}") }
+                      }
+                  }
+              }
+
+              ''')
+
+          cut('private fun showVaultItems', 'private fun persistReadPermission', r'''private fun showVaultItems() {
+                  val files = File(filesDir, "private_vault").listFiles { f -> f.extension == "spv" }?.sortedBy { it.name } ?: emptyList()
+                  if (files.isEmpty()) { toast("Vault খালি"); return }
+                  AlertDialog.Builder(this).setTitle("Private Videos")
+                      .setItems(Array(files.size) { "Private Video ${it + 1}" }) { _, w ->
+                          AlertDialog.Builder(this).setTitle("Private Video ${w + 1}")
+                              .setPositiveButton("চালান") { _, _ -> decryptAndPlay(files[w]) }
+                              .setNegativeButton("Vault থেকে মুছুন") { _, _ ->
+                                  AlertDialog.Builder(this).setMessage("স্থায়ীভাবে মুছবেন?")
+                                      .setPositiveButton("মুছুন") { _, _ -> files[w].delete() }
+                                      .setNegativeButton("না", null).show()
+                              }.show()
+                      }.setNegativeButton("বন্ধ", null).show()
+              }
+
+              private fun decryptAndPlay(file: File) {
+                  player.stop(); player.clearMediaItems(); clearCache()
+                  status("ভিডিও আনলক হচ্ছে…")
+                  io.execute {
+                      val cache = File(cacheDir, "vault_play_${System.currentTimeMillis()}")
+                      try {
+                          java.io.DataInputStream(FileInputStream(file)).use { input ->
+                              FileOutputStream(cache).use { out ->
+                                  val head = ByteArray(4).also { input.readFully(it) }
+                                  val v2 = String(head) == "SPV2"
+                                  // old files start directly with the 12-byte IV
+                                  val iv = ByteArray(12)
+                                  if (!v2) head.copyInto(iv)
+                                  input.readFully(iv, if (v2) 0 else 4, if (v2) 12 else 8)
+                                  val main = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, vaultKey(), GCMParameterSpec(128, iv)) }
+                                  if (!v2) CipherInputStream(input, main).use { it.copyTo(out) }
+                                  else {
+                                      val wrapped = ByteArray(input.readInt()).also { input.readFully(it) }
+                                      val key = javax.crypto.spec.SecretKeySpec(main.doFinal(wrapped), "AES")
+                                      var i = 0L
+                                      do {
+                                          val last = input.readBoolean()
+                                          val data = ByteArray(input.readInt()).also { input.readFully(it) }
+                                          out.write(chunk(Cipher.DECRYPT_MODE, key, i++, last).doFinal(data))
+                                      } while (!last)
+                                  }
+                              }
+                          }
+                          mainHandler.post {
+                              if (isDestroyed) { cache.delete(); return@post }
+                              selectedSubtitle = null; selectedVideo = Uri.fromFile(cache)
+                              selectedText.text = "Private Vault ভিডিও"
+                              playSelectedVideo()
+                          }
+                      } catch (e: Exception) {
+                          cache.delete()
+                          mainHandler.post { toast("ভিডিও খোলা যায়নি: ${e.message}") }
+                      }
+                  }
+              }
+
+              private fun chunk(mode: Int, key: SecretKey, index: Long, last: Boolean): Cipher =
+                  Cipher.getInstance("AES/GCM/NoPadding").apply {
+                      init(mode, key, GCMParameterSpec(128, java.nio.ByteBuffer.allocate(12).putInt(0).putLong(index).array()))
+                      updateAAD(byteArrayOf(if (last) 1 else 0))
+                  }
+
+              private fun fill(input: java.io.InputStream, b: ByteArray): Int {
+                  var n = 0
+                  while (n < b.size) { val r = input.read(b, n, b.size - n); if (r < 0) break; n += r }
+                  return n
+              }
+
+              private fun clearCache() {
+                  cacheDir.listFiles()?.filter { it.name.startsWith("vault_play_") }?.forEach { it.delete() }
+              }
+
+              private fun checkPin(pin: String): Boolean {
+                  val p = getSharedPreferences("vault", MODE_PRIVATE)
+                  if (System.currentTimeMillis() < p.getLong("locked_until", 0)) { toast("একটু পরে চেষ্টা করুন"); return false }
+                  val ok = verifyPin(pin, p.getString("pin_salt", "") ?: "", p.getString("pin_hash", "") ?: "")
+                  val fails = if (ok) 0 else p.getInt("fails", 0) + 1
+                  p.edit().putInt("fails", fails % 5)
+                      .putLong("locked_until", if (fails >= 5) System.currentTimeMillis() + 60000 else 0).apply()
+                  if (!ok) toast("PIN সঠিক নয়")
+                  return ok
+              }
+
+              private fun setupFullscreen() {
+                  val frame = playerView.parent as FrameLayout
+                  val card = frame.parent as LinearLayout
+                  val page = card.parent as LinearLayout
+                  var full = false
+                  fun apply(on: Boolean) {
+                      full = on
+                      for (i in 0 until page.childCount) page.getChildAt(i).let { if (it != card) it.visibility = if (on) View.GONE else View.VISIBLE }
+                      page.setPadding(if (on) 0 else dp(16), if (on) 0 else dp(10), if (on) 0 else dp(16), if (on) 0 else dp(24))
+                      val pad = if (on) 0 else dp(8)
+                      card.setPadding(pad, pad, pad, pad)
+                      requestedOrientation = if (on) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                          else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                      val bars = androidx.core.view.WindowInsetsControllerCompat(window, window.decorView)
+                      val types = androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                      if (on) bars.hide(types) else bars.show(types)
+                      window.decorView.postDelayed({
+                          playerView.layoutParams = playerView.layoutParams.apply { height = if (full) window.decorView.height else dp(225) }
+                      }, 350)
+                  }
+                  playerView.setFullscreenButtonClickListener { apply(it) }
+                  onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (full) playerView.findViewById<View>(androidx.media3.ui.R.id.exo_fullscreen).performClick()
+                          else finish()
+                      }
+                  })
+              }
+
+              ''')
+
+          rep('worker.shutdownNow()', 'worker.shutdownNow()\n        io.shutdownNow()\n        clearCache()')
+          P.write_text(s)
+          PY_EOF
